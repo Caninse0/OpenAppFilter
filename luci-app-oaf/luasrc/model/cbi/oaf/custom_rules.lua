@@ -1,6 +1,5 @@
 -- Custom rules (AdGuard Home syntax) editor for OpenAppFilter
 local cbi = require "luci.cbi"
-local fs = require "nixio.fs"
 local util = require "luci.util"
 
 local RULES_FILE = "/etc/appfilter/custom_rules.txt"
@@ -15,49 +14,36 @@ local function read_proc(path)
 	return v
 end
 
--- bytes occupied by the custom rule file (0 when it does not exist yet)
-local function rules_file_bytes()
-	local f = io.open(RULES_FILE, "r")
-	if not f then
-		return 0
-	end
-	local content = f:read("*a")
-	f:close()
-	return content and #content or 0
-end
-
--- Hard ceiling for the automatically calculated rule limit.
---
--- oafd allocates calloc(limit, sizeof(custom_rule_entry_t)) (264 bytes per
--- entry) and turns every domain rule into two kernel features, so a value
--- taken straight from the free disk space (hundreds of thousands on a roomy
--- overlay) would make the allocation fail and silently stop loading the
--- whole rule set. Keep the displayed value, the stored value and what the
--- daemon is willing to load identical by clamping here.
-local RULE_LIMIT_MAX = 2000
-
--- rule limit = (free disk bytes - custom rule file bytes) / 80
--- decimal units are used, so 1 MB = 1000 KB
+-- rule limit = floor((free memory MB - 10 MB reserve) / (6/150))
+-- /proc/meminfo reports kB (KiB); convert to MB (1 MB = 1024 kB) first,
+-- then deduct the 10 MB reserve. Each rule is budgeted at 6/150 MB:
+-- oafd holds a 264-byte entry and expands every domain rule into two
+-- kernel features (af_feature_node_t, ~736 bytes each), so the rule
+-- headroom is budgeted from free memory.
 local function calc_rule_limit()
-	local stat = fs.statvfs("/etc/appfilter") or fs.statvfs("/etc") or fs.statvfs("/")
-	if not stat then
+	local free_kb = nil
+	local f = io.open("/proc/meminfo", "r")
+	if f then
+		for line in f:lines() do
+			local v = line:match("^MemAvailable:%s+(%d+)") or line:match("^MemFree:%s+(%d+)")
+			if v then
+				free_kb = tonumber(v)
+				if line:find("^MemAvailable:") then
+					break
+				end
+			end
+		end
+		f:close()
+	end
+	if not free_kb then
 		return 0
 	end
-
-	local bavail = stat.bavail or stat.bfree or 0
-	local bsize = stat.bsize or stat.frsize or 0
-	local free_bytes = bavail * bsize - rules_file_bytes()
-
-	if free_bytes < 0 then
-		free_bytes = 0
+	local free_mb = free_kb / 1024
+	local usable_mb = free_mb - 10
+	if usable_mb < 0 then
+		usable_mb = 0
 	end
-
-	local limit = math.floor(free_bytes / 80)
-	if limit > RULE_LIMIT_MAX then
-		limit = RULE_LIMIT_MAX
-	end
-
-	return limit
+	return math.floor(usable_mb / (6 / 150))
 end
 
 local function push_rules()
@@ -73,7 +59,7 @@ s = m:section(NamedSection, "global", "global", translate("General"))
 s.anonymous = true
 s.addremove = false
 
--- The rule limit is derived from the disk state, never entered by the user.
+-- The rule limit is derived from the free memory state, never entered by the user.
 -- It is only written back to fwx.global.custom_rule_max_num from
 -- Map.on_after_save() below, and only when it differs from the stored value.
 local rule_limit = calc_rule_limit()
@@ -147,7 +133,7 @@ max_num.rawhtml = true
 function max_num.cfgvalue(self, section)
 	local text = translate("Current limit") .. ": " .. tostring(rule_limit) .. " " ..
 		translate("valid rules") .. ". " ..
-		translate("It is calculated in this page as floor((available disk space bytes - custom rule file bytes) / 80); decimal units are used, so 1 MB = 1000 KB; the limit is capped at %d rules."):format(RULE_LIMIT_MAX)
+		translate("It is calculated in this page as floor((free memory MB - 10 MB reserve) / (6/150)); the 10 MB reserve is deducted before the calculation, and there is no hard rule-count cap.")
 
 	if limit_changed then
 		text = text .. " " ..
@@ -165,8 +151,8 @@ local rules = s:option(TextValue, "_rules", translate("Rules (AdGuard Home Synta
 		"! comment or # comment - comment line<br/>" ..
 		"<br/>" ..
 		"Notes: custom rules are matched before the feature library; allow (ignore) rules have higher priority than block rules; " ..
-		"the rule must not contain # ; , [ or ]; the rule limit is calculated in this page as floor((available disk space bytes - custom rule file bytes) / 80), " ..
-		"using decimal units where 1 MB = 1000 KB; the limit is capped at %d rules; changes take effect within a few seconds after saving."):format(RULE_LIMIT_MAX))
+		"the rule must not contain # ; , [ or ]; the rule limit is calculated in this page as floor((free memory MB - 10 MB reserve) / (6/150)); " ..
+		"the 10 MB reserve is deducted before the calculation, and there is no hard rule-count cap; changes take effect within a few seconds after saving."))
 rules.rows = 22
 rules.rmempty = false
 rules.wrap = "off"
